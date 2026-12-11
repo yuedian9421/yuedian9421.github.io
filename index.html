@@ -125,6 +125,7 @@
   body:not(.entered) #themetag{opacity:0 !important}
   body:not(.entered) .chips{pointer-events:none}
   body.sheet-open .chips{opacity:0 !important;pointer-events:none}
+  body.sheet-open #hint{opacity:0 !important;transition:opacity .25s}
   .chips{transition:opacity .9s ease}
 
   /* ---------- toast ---------- */
@@ -146,6 +147,7 @@
 </style>
 </head>
 <body>
+<audio id="bgm" preload="metadata" loop playsinline style="display:none"></audio>
 <canvas id="stage"></canvas>
 <div id="clock"></div>
 <div id="themetag"></div>
@@ -769,6 +771,7 @@ function frame(now){
   clockEl.textContent = pad(d.getHours()) + ':' + pad(d.getMinutes()) + '  ' + (d.getMonth() + 1) + '.' + d.getDate();
 
   requestAnimationFrame(frame);
+if (QS.get('music') === '1'){ try{ startMusic(); document.title = 'MUSIC_OK'; }catch(e){ document.title = 'MUSIC_ERR:' + e.message; } }
 }
 var lastT = performance.now();
 
@@ -1105,74 +1108,261 @@ function closeSheet(){ sheetEl.classList.remove('on'); sheetMask.classList.remov
 chipMore.addEventListener('click', function(ev){ ev.stopPropagation(); openSheet(); });
 sheetMask.addEventListener('click', closeSheet);
 
-/* ================= 音乐（WebAudio 合成，无外部文件） ================= */
+/* ================= 音乐（WebAudio 合成 · 轻缓氛围钢琴，无外部文件） ================= */
 var AC = null, master = null, musicOn = false, musicTimer = null;
 var shMusic = document.getElementById('shMusic');
-var SEQ = [
-  64,64,64, 64,64,64, 64,67,60,62, 64, 65,65,65,65, 65,64,64,64,
-  62,62,64,62, 67, 64,64,64, 64,64,64, 64,67,60,62, 64, 65,65,65,65,
-  65,64,64,64, 67,67,65,62, 60, 0, 0
+
+var BAR = 4.32;                        /* 一小节 4.32s ≈ 56 BPM，慢 */
+var PROG = [
+  { root: 41, iv: [0, 4, 7, 11] },       /* Fmaj7  */
+  { root: 36, iv: [0, 4, 7, 11] },       /* Cmaj7  */
+  { root: 38, iv: [0, 3, 7, 10] },       /* Dm7    */
+  { root: 45, iv: [0, 3, 7, 10] }        /* Am7    */
 ];
-var SI = 0, NEXT_T = 0, STEP = 0.30;
+var ARP = [0, 2, 3, 2, 1, 3, 2, 1];
+var BI = 0, NEXT_BAR = 0;
+function mtof(m){ return 440 * Math.pow(2, (m - 69) / 12); }
+
 function ensureAC(){
   if (AC) return;
   var C = window.AudioContext || window.webkitAudioContext;
   if (!C) return;
   AC = new C();
   master = AC.createGain();
-  master.gain.value = 0.5;
-  master.connect(AC.destination);
+  master.gain.value = 0.62;
+
+  var lp = AC.createBiquadFilter();
+  lp.type = 'lowpass';
+  lp.frequency.value = 3200;
+  lp.Q.value = 0.35;
+  master.connect(lp);
+  lp.connect(AC.destination);
+
+  /* 简易混响：衰减噪声脉冲响应，营造大厅感 */
+  try{
+    var len = Math.floor(AC.sampleRate * 2.4);
+    var ir = AC.createBuffer(2, len, AC.sampleRate);
+    for (var c = 0; c < 2; c++){
+      var d = ir.getChannelData(c);
+      for (var i2 = 0; i2 < len; i2++){
+        d[i2] = (Math.random() * 2 - 1) * Math.pow(1 - i2 / len, 2.6);
+      }
+    }
+    var conv = AC.createConvolver();
+    conv.buffer = ir;
+    var wet = AC.createGain();
+    wet.gain.value = 0.36;
+    lp.connect(conv); conv.connect(wet); wet.connect(AC.destination);
+  }catch(e){}
 }
-function note(freq, t, dur){
+
+/* 钢琴式音色：三角波主体 + 二次泛音，快起音、长衰减 */
+function voice(freq, t, dur, vol, bright){
   var o = AC.createOscillator(), g = AC.createGain();
   o.type = 'triangle'; o.frequency.value = freq;
-  var o2 = AC.createOscillator(), g2 = AC.createGain();
-  o2.type = 'sine'; o2.frequency.value = freq * 2.01;
   g.gain.setValueAtTime(0.0001, t);
-  g.gain.linearRampToValueAtTime(0.085, t + 0.02);
-  g.gain.exponentialRampToValueAtTime(0.0006, t + dur);
-  g2.gain.setValueAtTime(0.0001, t);
-  g2.gain.linearRampToValueAtTime(0.028, t + 0.012);
-  g2.gain.exponentialRampToValueAtTime(0.0004, t + dur * 0.55);
+  g.gain.linearRampToValueAtTime(vol, t + 0.014);
+  g.gain.exponentialRampToValueAtTime(0.0003, t + dur);
   o.connect(g); g.connect(master);
-  o2.connect(g2); g2.connect(master);
-  o.start(t); o.stop(t + dur + 0.04);
-  o2.start(t); o2.stop(t + dur + 0.04);
+  o.start(t); o.stop(t + dur + 0.06);
+  if (bright){
+    var o2 = AC.createOscillator(), g2 = AC.createGain();
+    o2.type = 'sine'; o2.frequency.value = freq * 2;
+    g2.gain.setValueAtTime(0.0001, t);
+    g2.gain.linearRampToValueAtTime(vol * 0.22, t + 0.03);
+    g2.gain.exponentialRampToValueAtTime(0.0002, t + dur * 0.45);
+    o2.connect(g2); g2.connect(master);
+    o2.start(t); o2.stop(t + dur * 0.5);
+  }
 }
+
+/* 柔和铺底：正弦波，慢起音慢收 */
+function padVoice(freq, t, dur, vol){
+  var o = AC.createOscillator(), g = AC.createGain();
+  o.type = 'sine'; o.frequency.value = freq;
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.linearRampToValueAtTime(vol, t + 1.1);
+  g.gain.setValueAtTime(vol, t + dur * 0.55);
+  g.gain.exponentialRampToValueAtTime(0.0004, t + dur);
+  o.connect(g); g.connect(master);
+  o.start(t); o.stop(t + dur + 0.1);
+}
+
+function scheduleBar(t){
+  var ch = PROG[BI % PROG.length];
+  var k, deg, midi;
+  for (k = 0; k < ch.iv.length; k++){
+    padVoice(mtof(ch.root + 24 + ch.iv[k]), t, BAR * 1.15, 0.026);
+  }
+  padVoice(mtof(ch.root), t, BAR * 1.08, 0.052);
+  for (k = 0; k < 8; k++){
+    if (k === 7) continue;
+    deg = ARP[k];
+    midi = ch.root + 24 + ch.iv[deg];
+    voice(mtof(midi), t + k * (BAR / 8), 1.6, (k === 0 ? 0.070 : 0.046), true);
+  }
+  if (BI % 2 === 1){
+    voice(mtof(ch.root + 48 + ch.iv[2]), t + BAR * 0.62, 3.0, 0.020, false);
+  }
+  BI++;
+}
+
 function pumpMusic(){
   if (!AC || !musicOn) return;
   var now = AC.currentTime;
-  if (NEXT_T < now) NEXT_T = now + 0.06;
-  while (NEXT_T < now + 0.85){
-    var n = SEQ[SI % SEQ.length];
-    if (n) note(440 * Math.pow(2, (n - 69) / 12), NEXT_T, STEP * 1.45);
-    NEXT_T += STEP; SI++;
+  if (NEXT_BAR < now) NEXT_BAR = now + 0.08;
+  while (NEXT_BAR < now + 1.2){
+    scheduleBar(NEXT_BAR);
+    NEXT_BAR += BAR;
   }
 }
-function startMusic(){
+
+/* ============ 真实音轨：找得到 mp3 就播它，找不到回落合成轻音乐 ============ */
+var TRACKS = ['music.mp3', 'music.m4a', 'music.ogg', 'music.wav',
+              'All I Want For Christmas Is You.mp3', 'all-i-want.mp3'];
+var trackEl = null, trackReady = false, trackProbed = false, trackFade = null;
+
+var bgm = document.getElementById('bgm');
+
+/* iOS 只认用户手势里 play() 过的 audio 元素：先把元素“解锁” */
+function primeAudio(){
+  if (!bgm) return;
+  try {
+    if (!bgm.getAttribute('src')) bgm.src = TRACKS[0];
+    var p = bgm.play();
+    if (p && p.catch) p.catch(function(){});
+    setTimeout(function(){ try { if (!musicOn) bgm.pause(); } catch(e){} }, 40);
+  } catch(e){}
+}
+
+function probeTrack(cb){
+  if (!bgm){ cb(false); return; }
+  if (trackProbed){ cb(trackReady); return; }
+  trackProbed = true;
+  var i = 0;
+  (function next(){
+    if (i >= TRACKS.length){ trackReady = false; cb(false); return; }
+    var settled = false;
+    var ok = function(){
+      if (settled) return; settled = true;
+      cleanup();
+      trackEl = bgm; trackReady = true; cb(true);
+    };
+    var fail = function(){
+      if (settled) return; settled = true;
+      cleanup();
+      i++; next();
+    };
+    function cleanup(){
+      bgm.removeEventListener('loadedmetadata', ok);
+      bgm.removeEventListener('canplay', ok);
+      bgm.removeEventListener('error', fail);
+    }
+    bgm.addEventListener('loadedmetadata', ok);
+    bgm.addEventListener('canplay', ok);
+    bgm.addEventListener('error', fail);
+    try { bgm.src = TRACKS[i]; bgm.load(); } catch(e){ fail(); return; }
+    setTimeout(function(){ if (!settled) fail(); }, 12000);
+  })();
+}
+
+function fadeTrack(to, ms){
+  if (!trackEl) return;
+  clearInterval(trackFade);
+  var from = trackEl.volume, t0 = Date.now();
+  trackFade = setInterval(function(){
+    var k = Math.min(1, (Date.now() - t0) / ms);
+    try { trackEl.volume = Math.max(0, Math.min(1, from + (to - from) * k)); } catch(e){}
+    if (k >= 1) clearInterval(trackFade);
+  }, 60);
+}
+
+function playTrack(){
+  if (!trackEl) return;
+  try { trackEl.currentTime = 0; } catch(e){}
+  trackEl.volume = 0;
+  var p;
+  try { p = trackEl.play(); } catch(e){ p = null; }
+  var retry = function(){
+    if (!trackEl || !musicOn) return;
+    try {
+      var q = trackEl.play();
+      if (q && q.then) q.then(function(){ fadeTrack(0.55, 2200); }).catch(function(){});
+      else fadeTrack(0.55, 2200);
+    } catch(e){}
+    document.removeEventListener('pointerdown', retry);
+    document.removeEventListener('touchstart', retry);
+  };
+  if (p && p.then){
+    p.then(function(){ fadeTrack(0.55, 2200); }).catch(function(){
+      /* 浏览器要求先有手势：等下一次触碰再播 */
+      document.addEventListener('pointerdown', retry);
+      document.addEventListener('touchstart', retry);
+    });
+  } else {
+    fadeTrack(0.55, 2200);
+  }
+}
+
+function startSynth(){
   ensureAC();
-  if (!AC) { toast('此浏览器不支持音频'); return; }
-  if (AC.state === 'suspended') AC.resume();
+  if (!AC) return;
+  if (AC.state === 'suspended'){
+    AC.resume();
+    var resumeFn = function(){
+      if (AC.state === 'suspended') AC.resume();
+      NEXT_BAR = 0; BI = 0;
+      pumpMusic();
+      document.removeEventListener('pointerdown', resumeFn);
+      document.removeEventListener('touchstart', resumeFn);
+    };
+    document.addEventListener('pointerdown', resumeFn);
+    document.addEventListener('touchstart', resumeFn);
+  }
+  NEXT_BAR = 0; BI = 0;
+  clearInterval(musicTimer);
+  musicTimer = setInterval(pumpMusic, 200);
+  pumpMusic();
+}
+
+function startMusic(silent){
   if (musicOn) return;
   musicOn = true;
-  NEXT_T = 0; SI = 0;
-  clearInterval(musicTimer);
-  musicTimer = setInterval(pumpMusic, 180);
-  pumpMusic();
   shMusic.classList.add('on');
   try{ localStorage.setItem('xmas-music', '1'); }catch(e){}
+  probeTrack(function(ok){
+    if (!musicOn) return;
+    if (ok){
+      playTrack();
+      if (!silent) toast('♫ All I Want For Christmas Is You');
+    } else {
+      startSynth();
+      if (!silent) toast('♫ 轻音乐 · 雪落无声（没找到 music.mp3）');
+    }
+  });
 }
+
 function stopMusic(){
   musicOn = false;
   clearInterval(musicTimer);
+  clearInterval(trackFade);
+  if (trackEl) { try { trackEl.pause(); } catch(e){} }
+  if (AC && AC.state === 'running') { try { AC.suspend(); } catch(e){} }
   shMusic.classList.remove('on');
   try{ localStorage.setItem('xmas-music', '0'); }catch(e){}
 }
+
 shMusic.addEventListener('click', function(){
   if (musicOn) { stopMusic(); toast('音乐已关闭'); }
-  else { startMusic(); toast('♫ Jingle Bells'); }
+  else { primeAudio(); startMusic(false); }
 });
-try{ if (localStorage.getItem('xmas-music') === '1') { musicOn = true; shMusic.classList.add('on'); } }catch(e){}
+try{
+  if (localStorage.getItem('xmas-music') === '1') { startMusic(true); }
+  else if (localStorage.getItem('xmas-music') === null) {
+    /* 第一次来：提示一次轻音乐在哪 */
+    setTimeout(function(){ if (!musicOn) toast('点「＋ 更多 → ♫音乐」放轻音乐'); }, 2200);
+  }
+}catch(e){}
 
 /* ================= 相册（漂浮相框） ================= */
 var PHOTOS = [];
